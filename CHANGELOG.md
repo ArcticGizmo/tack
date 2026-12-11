@@ -7,16 +7,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- `tool install` on Windows 11 on Arm falls back to the x64 build when there's no arm64 one, and says so first
-- The native build still wins whenever it exists, even if it means an older patch of the line you asked for
-- `tool available` lists those versions too, marked `x64 only, runs emulated`, rather than pretending they don't exist
-- `installed` now says which architecture it installed
-- tack itself now comes in ARM64, so your shims stop translating every `node` call through x64 emulation
-- `tack update` moves an x64 tack on ARM64 Windows to the native build, once a release has one
-- `install.ps1` picks the right installer for your machine, even when PowerShell is the one being emulated
-- `install.ps1` refuses to install over an existing tack, which would have taken your config and installs with it
-- Every release checks its binaries are the architecture they say they are
-- Pull requests get CI, on both architectures
+---
+
+## [v0.2.4] - 2026-12-11
+
+- tack ships a native ARM64 build (your shims thank you)
+- `tack update` moves an x64 tack on ARM64 to it
+- `install.ps1` picks the installer for your machine's architecture
+- ...even when PowerShell itself is the one being emulated
+- `install.ps1` won't install over tack and take your config with it
+- `tool install` falls back to emulated x64 on ARM64, and warns first
+- A native build still wins, even an older patch of that line
+- `tool available` marks those `x64 only, runs emulated`
+- `installed` names the architecture it installed
 
 ---
 
