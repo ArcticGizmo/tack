@@ -99,7 +99,7 @@ tack tool remove node@20.20.2       # unregisters it and deletes its files
 `tool install` downloads the official build (from nodejs.org, or python.org's zips), checks it, unpacks it into tack's own folder and registers it exactly as `tool add` would. It's opt-in: `tool add` still takes installs from anywhere, and the two mix freely. Only `tool install` and `tool available` use the network. The shim never does, and a `tack.yml` can never cause a download. A repo can pin `node: 20`, but only you decide to fetch it.
 
 - **Aliases are resolved when you install.** `node@20`, `node@lts` and `python@latest` register the exact version they found (`node@20.20.2`). Pins match by prefix, so `node: 20` in a `tack.yml` still picks it. Pre-releases are installed only when you name one exactly (`python@3.15.0rc2`). Python has no LTS, so `python@lts` is an error. A version that's already registered from somewhere else is refused rather than replaced, so remove it first.
-- **Where they go.** `%LocalAppData%\tack\installs\<tool>\<version>\`. It's local rather than roaming because these folders are hundreds of MB and specific to the machine's architecture. They survive `tack update`, and uninstalling tack keeps them along with the rest of its data. Builds are always for your machine's native architecture, with no quiet fallback to x64 emulation on arm64. That means Node 18 and older, which have no arm64 build, fail on arm64 and say so.
+- **Where they go.** `%LocalAppData%\tack\installs\<tool>\<version>\`. It's local rather than roaming because these folders are hundreds of MB and specific to the machine's architecture. They survive `tack update`, and uninstalling tack keeps them along with the rest of its data. tack picks the build for your machine's native architecture whenever the vendor publishes one. On Windows 11 on Arm, a version with no arm64 build (Node 18 and older) gets the x64 build instead, which Windows runs under emulation. tack warns before it downloads one, and `tool available` marks those versions `x64 only, runs emulated`. Windows 10 on Arm can't run x64, so there those versions fail and say why.
 - **Integrity fails closed.** Downloads are HTTPS only, every redirect included. The archive's SHA-256 has to match the vendor's published value (Node's `SHASUMS256.txt`, python.org's index), or the download is deleted and nothing is registered. Installs unpack into a staging folder and move into place only when complete, so a failed or interrupted install never leaves a half-registered version behind.
 - **What that check doesn't prove.** The hash comes from the same host as the archive, so it catches a damaged or truncated download but not a forged one. That's the same position `install.ps1` takes for tack itself, and only checking signatures (still to come) would close the gap. Behind a TLS-inspecting gateway, the archive and its hash both pass through something that could rewrite them. Gateways like that often hold a download until they've scanned all of it too. tack says it's waiting for the server rather than sitting at 0%.
 - **Python is 3.11 onwards,** since that's where python.org starts publishing hashed zips. Older versions can still be registered with `tool add`. The zip ships without `pip.exe`, so tack makes a working `pip` and `pip3` offline from the pip bundled in the zip. It adds no registry entries, `py` launcher or `python3` alias.
@@ -192,7 +192,11 @@ tack tool install node@lts      # or let tack fetch one
 tack info
 ```
 
-What the script does, in order: resolves the latest release, fetches `SHA256SUMS.txt` and `Tack-win-Setup.exe`, **checks the installer against the manifest and deletes it rather than run it on any mismatch**, then hands off to the installer and runs `tack setup` in your terminal to show where tack landed. It's [`install.ps1`](install.ps1) in this repo — read it before piping it into your shell, the same as you should with any installer.
+What the script does, in order: resolves the latest release, fetches `SHA256SUMS.txt` and the installer for your machine (`Tack-win-arm64-Setup.exe` on ARM64 Windows, `Tack-win-Setup.exe` everywhere else), **checks the installer against the manifest and deletes it rather than run it on any mismatch**, then hands off to the installer and runs `tack setup` in your terminal to show where tack landed. It's [`install.ps1`](install.ps1) in this repo — read it before piping it into your shell, the same as you should with any installer.
+
+It reads the machine's architecture from the registry rather than from PowerShell, which reports x64 when it's itself running emulated. Set `$env:TACK_ARCH = 'x64'` to put the x64 build on an ARM64 PC anyway. A pinned release from before ARM64 builds existed installs as x64, with a warning.
+
+**It won't install over an existing tack.** Velopack's installer, run over an install, replaces the whole `%LocalAppData%\Tack\` folder, and that's also where your config, shims and managed Node and Python live. Use `tack update` instead. If you really mean to start again, `$env:TACK_FORCE = '1'` lets it go ahead.
 
 Pin a version instead of taking the latest:
 
@@ -204,9 +208,9 @@ Because PowerShell rather than a browser does the downloading, nothing is tagged
 
 ### Installer by hand
 
-Prefer to click things: download `Tack-win-Setup.exe` from the
-[latest release](https://github.com/ArcticGizmo/tack/releases/latest) and run it. Identical install,
-identical self-updates.
+Prefer to click things: download `Tack-win-Setup.exe` (or `Tack-win-arm64-Setup.exe` on ARM64 Windows) from
+the [latest release](https://github.com/ArcticGizmo/tack/releases/latest) and run it. Identical install,
+identical self-updates. Don't run it over an existing tack; see above.
 
 A browser download *is* tagged with the mark-of-the-web, so SmartScreen shows the blue **"Windows protected
 your PC"** dialog — click **More info → Run anyway**, or use the one-liner above and skip it. To check the
@@ -234,6 +238,8 @@ tack update           # get it
 
 `tack update` downloads the latest release and swaps it in as the command exits. The next `tack` you type is the new one. Every shim is then restamped with the new build, so fixes to the proxy reach tools you registered long ago. Versions installed with `tack tool install` aren't touched. Run `tack changelog` to see what changed.
 
+An x64 tack on ARM64 Windows (installed before there was an ARM64 build, or on purpose) runs every shim under emulation. `tack update` notices, and moves it to the native ARM64 build as soon as a release has one at least as new, shims included. It says so as it goes. From then on it updates from the ARM64 feed.
+
 The one-liner is only a verified download-and-run wrapper around the installer, so an install through it is
 an ordinary installed copy — Velopack owns everything from there, and you never need to re-run the script.
 Only a hand-extracted portable zip is outside that: download the new release and replace the folder.
@@ -252,9 +258,11 @@ Releases are created by pushing a version tag. GitHub Actions handles the build 
    git tag v0.2.0
    git push origin v0.2.0
    ```
-4. GitHub Actions publishes `tack.exe` and the NativeAOT `tack-shim.exe`, records the shim's start-up latency
-   in the run summary, and packs both with Velopack. The `release` job then flattens the artifacts, writes
-   `SHA256SUMS.txt` over them, and uploads the lot to the release page
+4. GitHub Actions builds twice, x64 on `windows-latest` and ARM64 on `windows-11-arm`. Each publishes
+   `tack.exe` and the NativeAOT `tack-shim.exe`, checks both are the architecture it claims, records the
+   shim's start-up latency in the run summary, and packs both with Velopack. x64 goes on the default `win`
+   channel (`Tack-win-Setup.exe`, unchanged), ARM64 on `win-arm64` (`Tack-win-arm64-Setup.exe`). The `release`
+   job then flattens the artifacts, writes `SHA256SUMS.txt` over them, and uploads the lot to the release page
 
 Everyone can then run `tack update` to get the new version.
 
@@ -269,7 +277,12 @@ wrong manifest is worse than a failed release:
 
 - a duplicate asset basename fails the release rather than publishing one of two different files under one
   name;
-- a missing `Tack-win-Setup.exe` fails the release, since the one-liner resolves that asset by name.
+- a missing `Tack-win-Setup.exe`, `Tack-win-arm64-Setup.exe` or either Velopack feed (`releases.win.json`,
+  `releases.win-arm64.json`) fails the release, since the one-liner and `tack update` resolve them by name.
+
+Pull requests run [`ci.yml`](.github/workflows/ci.yml) on both architectures: the tests, the installer
+tests, the same publishes, the architecture check and a `tack --version`. A broken ARM64 toolchain then
+shows up on the PR rather than on a release tag.
 
 `install.ps1` refuses to install a release that has no `SHA256SUMS.txt`. If you ever hand-upload a release,
 run `publish.bat` (it writes the same manifest into `releases\`) and include the file.
@@ -294,11 +307,14 @@ dotnet tool install -g vpk
 Then run:
 
 ```
-publish.bat        # Tack-win-Setup.exe + SHA256SUMS.txt
+publish.bat                # x64: Tack-win-Setup.exe + SHA256SUMS.txt
+publish.bat arm64          # ARM64: Tack-win-arm64-Setup.exe + SHA256SUMS.txt
+publish.bat 1.2.3 arm64    # a version too, in either order
 ```
 
-Artifacts land in `releases/`. NativeAOT needs Visual Studio's **Desktop development with C++** workload to
-link. Without it, `publish.bat` falls back to a self-contained single-file shim, which works but starts
+Artifacts land in `releases/`; each architecture is published into its own emptied `publish\win-<arch>\`
+first, so one can't leak into the other. NativeAOT needs Visual Studio's **Desktop development with C++**
+workload to link (plus its **C++ ARM64 build tools** for arm64). Without it, `publish.bat` falls back to a self-contained single-file shim, which works but starts
 noticeably slower than a CI build. `publish.bat` hashes everything currently in `releases\`, which
 accumulates older versions' `.nupkg`s locally; CI starts from a clean artifact set.
 

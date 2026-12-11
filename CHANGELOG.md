@@ -9,6 +9,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [v0.2.4] - 2026-12-11
+
+- tack ships a native ARM64 build (your shims thank you)
+- `tack update` moves an x64 tack on ARM64 to it
+- `install.ps1` picks the installer for your machine's architecture
+- ...even when PowerShell itself is the one being emulated
+- `install.ps1` won't install over tack and take your config with it
+- `tool install` falls back to emulated x64 on ARM64, and warns first
+- A native build still wins, even an older patch of that line
+- `tool available` marks those `x64 only, runs emulated`
+- `installed` names the architecture it installed
+
+---
+
 ## [v0.2.3] - 2026-10-08
 
 - `tack reshim` shims what `npm i -g` and `pip install` added

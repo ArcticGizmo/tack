@@ -6,7 +6,9 @@ namespace Tack.Core.Installs;
 /// <summary>One row of <c>tack tool available</c>.</summary>
 /// <param name="Unavailable">Why <c>tool install</c> would refuse it (no build for this architecture, no checksum),
 /// or null when it can be installed. Only listed with <c>--all</c>.</param>
-public sealed record AvailableVersion(string Version, string? Lts, bool PreRelease, string? Unavailable);
+/// <param name="Emulated">The architecture it would be installed for when that isn't the host's own (no native
+/// build, so the host would run it under emulation), otherwise null.</param>
+public sealed record AvailableVersion(string Version, string? Lts, bool PreRelease, string? Unavailable, Architecture? Emulated = null);
 
 /// <summary>
 /// What <c>tack tool available</c> lists, newest first. By default the newest installable release of each line
@@ -17,9 +19,9 @@ public sealed record AvailableVersion(string Version, string? Lts, bool PreRelea
 public static class Available
 {
     public static IReadOnlyList<AvailableVersion> List(IToolSource source, IReadOnlyList<RemoteVersion> versions,
-        Architecture arch, string? prefix = null, bool all = false)
+        Host host, string? prefix = null, bool all = false)
     {
-        var sorted = versions.OrderByDescending(v => v.Version, VersionOrder.Comparer).Select(v => Row(source, v, arch));
+        var sorted = versions.OrderByDescending(v => v.Version, VersionOrder.Comparer).Select(v => Row(v, host));
 
         if (all)
             return sorted.ToList();
@@ -36,11 +38,11 @@ public static class Available
         return sorted.Where(r => r.Unavailable is null && !r.PreRelease && seen.Add(Line(r.Version, source.LineSegments))).ToList();
     }
 
-    private static AvailableVersion Row(IToolSource source, RemoteVersion v, Architecture arch)
+    private static AvailableVersion Row(RemoteVersion v, Host host)
     {
-        string? why = v.VerifiableArchive(arch) is not null ? null
-            : v.Archives.ContainsKey(arch) ? "no checksum published"
-            : $"no {VersionSpec.ArchName(arch)} build";
+        if (VersionSpec.Build(v, host) is { } build)
+            return new AvailableVersion(v.Version, v.Lts, v.PreRelease, null, build.Emulated ? build.Arch : null);
+        string why = host.All.Any(v.Archives.ContainsKey) ? "no checksum published" : $"no {host.Describe()} build";
         return new AvailableVersion(v.Version, v.Lts, v.PreRelease, why);
     }
 

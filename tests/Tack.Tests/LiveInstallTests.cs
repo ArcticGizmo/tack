@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using Tack.Core.Config;
 using Tack.Core.Installs;
 using Xunit;
@@ -28,9 +27,9 @@ public sealed class LiveInstallTests : IDisposable
     {
         using var net = new HttpDownloader("tack-tests");
         var index = await ToolIndex.LoadAsync(source, net.GetStringAsync);
-        var remote = VersionSpec.Resolve(source, index, spec, RuntimeInformation.OSArchitecture);
-        string? sums = remote.ChecksumsUrl is { } u ? await net.GetStringAsync(u, default) : null;
-        var plan = source.Plan(remote, RuntimeInformation.OSArchitecture, sums);
+        var resolved = VersionSpec.Resolve(source, index, spec, Host.Current());
+        string? sums = resolved.Remote.ChecksumsUrl is { } u ? await net.GetStringAsync(u, default) : null;
+        var plan = source.Plan(resolved.Remote, resolved.Arch, sums);
         return await new Installer(_root, net, new ProcessRunner()).InstallAsync(plan);
     }
 

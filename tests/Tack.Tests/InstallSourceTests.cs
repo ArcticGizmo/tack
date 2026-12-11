@@ -34,10 +34,13 @@ public sealed class NodeSourceTests
     private static readonly IReadOnlyList<RemoteVersion> Index = InstallFixtures.Node();
 
     private static string Resolve(string spec, Architecture arch = Architecture.X64) =>
-        VersionSpec.Resolve(Source, Index, spec, arch).Version;
+        VersionSpec.Resolve(Source, Index, spec, Host.NativeOnly(arch)).Version;
 
     private static string Fails(string spec, Architecture arch = Architecture.X64) =>
-        Assert.Throws<InstallException>(() => VersionSpec.Resolve(Source, Index, spec, arch)).Message;
+        Assert.Throws<InstallException>(() => VersionSpec.Resolve(Source, Index, spec, Host.NativeOnly(arch))).Message;
+
+    // Windows 11 on Arm: arm64, and x64 under emulation.
+    private static readonly Host Arm64Win11 = Host.Detect(Architecture.Arm64, new Version(10, 0, 26100));
 
     [Fact]
     public void Parses_versions_lts_names_builds_and_checksum_urls()
@@ -81,6 +84,34 @@ public sealed class NodeSourceTests
     [Fact]
     public void An_exact_version_with_no_arm64_build_says_what_it_is_built_for() =>
         Assert.Contains("node 18.20.8 has no Windows arm64 build on nodejs.org (it's built for x64)", Fails("18.20.8", Architecture.Arm64));
+
+    [Theory]
+    [InlineData("lts", "24.21.0")]
+    [InlineData("latest", "26.10.0")]
+    [InlineData("20", "20.20.2")]
+    [InlineData("24.21.0", "24.21.0")]
+    public void Arm64_with_x64_emulation_takes_the_native_build_when_there_is_one(string spec, string expected)
+    {
+        var r = VersionSpec.Resolve(Source, Index, spec, Arm64Win11);
+        Assert.Equal((expected, Architecture.Arm64, false), (r.Version, r.Arch, r.Emulated));
+    }
+
+    [Theory]
+    [InlineData("18", "18.20.8")]
+    [InlineData("18.20.8", "18.20.8")]
+    [InlineData("16", "16.20.2")]
+    public void Arm64_with_x64_emulation_falls_back_to_x64_when_there_is_no_arm64_build(string spec, string expected)
+    {
+        var r = VersionSpec.Resolve(Source, Index, spec, Arm64Win11);
+        Assert.Equal((expected, Architecture.X64, true), (r.Version, r.Arch, r.Emulated));
+    }
+
+    [Theory]
+    [InlineData(Architecture.Arm64, 22000, new[] { Architecture.Arm64, Architecture.X64 })] // Windows 11
+    [InlineData(Architecture.Arm64, 19045, new[] { Architecture.Arm64 })] // Windows 10 on Arm emulates only x86
+    [InlineData(Architecture.X64, 26100, new[] { Architecture.X64 })]
+    public void A_host_emulates_x64_only_on_windows_11_on_arm(Architecture native, int build, Architecture[] expected) =>
+        Assert.Equal(expected, Host.Detect(native, new Version(10, 0, build)).All);
 
     [Fact]
     public void A_prefix_respects_the_dot_boundary() => Assert.Contains("no Windows build of node 2.", Fails("2"));
@@ -156,10 +187,10 @@ public sealed class PythonSourceTests
     private static readonly IReadOnlyList<RemoteVersion> Index = InstallFixtures.Python();
 
     private static string Resolve(string spec, Architecture arch = Architecture.X64) =>
-        VersionSpec.Resolve(Source, Index, spec, arch).Version;
+        VersionSpec.Resolve(Source, Index, spec, Host.NativeOnly(arch)).Version;
 
     private static string Fails(string spec, Architecture arch = Architecture.X64) =>
-        Assert.Throws<InstallException>(() => VersionSpec.Resolve(Source, Index, spec, arch)).Message;
+        Assert.Throws<InstallException>(() => VersionSpec.Resolve(Source, Index, spec, Host.NativeOnly(arch))).Message;
 
     [Fact]
     public void Reads_both_pages_and_only_the_standard_core_builds()
@@ -273,25 +304,39 @@ public sealed class AvailableTests
     private static readonly NodeSource Node = new();
     private static readonly PythonSource Python = new();
 
+    private static readonly Host X64 = Host.NativeOnly(Architecture.X64);
+
     private static string[] List(IToolSource source, IReadOnlyList<RemoteVersion> index, Architecture arch = Architecture.X64,
         string? prefix = null, bool all = false) =>
-        Available.List(source, index, arch, prefix, all).Select(r => r.Version).ToArray();
+        Available.List(source, index, Host.NativeOnly(arch), prefix, all).Select(r => r.Version).ToArray();
 
     [Fact]
     public void Node_shows_the_newest_of_each_major_with_lts_names()
     {
-        var rows = Available.List(Node, InstallFixtures.Node(), Architecture.X64);
+        var rows = Available.List(Node, InstallFixtures.Node(), X64);
 
         Assert.Equal(new[] { "26.10.0", "25.9.0", "24.21.0", "23.11.1", "22.23.3", "21.7.3", "20.20.2", "19.9.0", "18.20.8", "17.9.1", "16.20.2" },
             rows.Select(r => r.Version));
         Assert.Equal("Krypton", rows.Single(r => r.Version == "24.21.0").Lts);
         Assert.All(rows, r => Assert.Null(r.Unavailable));
+        Assert.All(rows, r => Assert.Null(r.Emulated));
     }
 
     [Fact]
     public void Node_on_arm64_leaves_out_lines_with_no_arm64_build() =>
         Assert.Equal(new[] { "26.10.0", "25.9.0", "24.21.0", "23.11.1", "22.23.3", "21.7.3", "20.20.2", "19.9.0" },
             List(Node, InstallFixtures.Node(), Architecture.Arm64));
+
+    [Fact]
+    public void Node_on_arm64_with_x64_emulation_lists_x64_only_lines_as_emulated()
+    {
+        var rows = Available.List(Node, InstallFixtures.Node(), Host.Detect(Architecture.Arm64, new Version(10, 0, 26100)));
+
+        Assert.Equal(new[] { "26.10.0", "25.9.0", "24.21.0", "23.11.1", "22.23.3", "21.7.3", "20.20.2", "19.9.0", "18.20.8", "17.9.1", "16.20.2" },
+            rows.Select(r => r.Version));
+        Assert.Equal(new[] { "18.20.8", "17.9.1", "16.20.2" }, rows.Where(r => r.Emulated == Architecture.X64).Select(r => r.Version));
+        Assert.All(rows, r => Assert.Null(r.Unavailable));
+    }
 
     [Theory]
     [InlineData("24", new[] { "24.21.0", "24.20.0", "24.0.0" })]
@@ -311,7 +356,7 @@ public sealed class AvailableTests
     [Fact]
     public void A_prefix_includes_pre_releases_of_that_line()
     {
-        var row = Assert.Single(Available.List(Python, InstallFixtures.Python(), Architecture.X64, prefix: "3.15"));
+        var row = Assert.Single(Available.List(Python, InstallFixtures.Python(), X64, prefix: "3.15"));
         Assert.Equal("3.15.0rc2", row.Version);
         Assert.True(row.PreRelease);
     }
@@ -319,12 +364,12 @@ public sealed class AvailableTests
     [Fact]
     public void All_lists_everything_and_says_what_cant_be_installed()
     {
-        var rows = Available.List(Python, InstallFixtures.Python(), Architecture.X64, all: true);
+        var rows = Available.List(Python, InstallFixtures.Python(), X64, all: true);
 
         Assert.Equal(new[] { "3.15.0rc2", "3.14.8", "3.13.16", "3.12.10", "3.12.9", "3.11.0", "3.10.11" }, rows.Select(r => r.Version));
         Assert.Equal("no checksum published", rows.Single(r => r.Version == "3.10.11").Unavailable);
 
-        var node = Available.List(Node, InstallFixtures.Node(), Architecture.Arm64, all: true);
+        var node = Available.List(Node, InstallFixtures.Node(), Host.NativeOnly(Architecture.Arm64), all: true);
         Assert.Equal("no arm64 build", node.Single(r => r.Version == "18.20.8").Unavailable);
     }
 }

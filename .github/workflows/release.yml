@@ -8,13 +8,29 @@ on:
 permissions:
   contents: write
 
-# One build job (Windows - tack is Windows-only in v1) produces the artifacts but does NOT touch the GitHub
-# Release. The final `release` job `needs` it, so a build failure means no release is published (rather than
-# a half-populated one). This runner has the C++ build tools, so tack-shim links as NativeAOT here (unlike a
-# fresh dev box, where publish.bat falls back to a self-contained single-file shim).
+# Two build legs (Windows x64 and Windows ARM64 - tack is Windows-only in v1) produce the artifacts but do NOT
+# touch the GitHub Release. The final `release` job `needs` both, so a failure on either means no release is
+# published (rather than a half-populated one). Both runners have the C++ build tools, so tack-shim links as
+# NativeAOT here (unlike a fresh dev box, where publish.bat falls back to a self-contained single-file shim).
 jobs:
   build-windows:
-    runs-on: windows-latest
+    # One leg per architecture, each on a runner of that architecture, so the NativeAOT shim links natively
+    # rather than through a cross-linker. windows-11-arm is GitHub's hosted ARM64 runner. The x64 leg packs on
+    # Velopack's default "win" channel, exactly as before, so its asset names (Tack-win-Setup.exe, RELEASES,
+    # releases.win.json) and every existing install's update feed are unchanged. The ARM64 leg packs on
+    # "win-arm64" (Tack-win-arm64-Setup.exe, releases.win-arm64.json, ...); an ARM64 install's updater follows
+    # that channel on its own, and `tack update` moves an x64 install on ARM64 Windows onto it.
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            pack-args: ''
+          - arch: arm64
+            runner: windows-11-arm
+            pack-args: '--runtime win-arm64 --channel win-arm64'
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -34,17 +50,22 @@ jobs:
       # tack.exe is the Velopack mainExe: it hosts the install/update/uninstall hooks that wire PATH.
       - name: Publish tack (CLI)
         run: |
-          dotnet publish src/Tack.Cli/Tack.Cli.csproj -c Release -r win-x64 --self-contained true `
+          dotnet publish src/Tack.Cli/Tack.Cli.csproj -c Release -r win-${{ matrix.arch }} --self-contained true `
             -p:PublishSingleFile=true `
             -p:EnableCompressionInSingleFile=true `
             -p:DebugType=embedded `
             -p:Version=${{ steps.version.outputs.VERSION }} `
             -o publish/
 
-      # tack-shim into the SAME dir so Velopack packs both together. windows-latest ships the C++ build
+      # tack-shim into the SAME dir so Velopack packs both together. Both runner images ship the C++ build
       # tools, so this links as NativeAOT (the real, fast shim).
       - name: Publish tack-shim (NativeAOT)
-        run: dotnet publish src/Tack.Shim/Tack.Shim.csproj -c Release -r win-x64 -p:Version=${{ steps.version.outputs.VERSION }} -o publish/
+        run: dotnet publish src/Tack.Shim/Tack.Shim.csproj -c Release -r win-${{ matrix.arch }} -p:Version=${{ steps.version.outputs.VERSION }} -o publish/
+
+      # The packed binaries must be the architecture this leg's channel promises, or ARM64 installs would get
+      # x64 (or the reverse) with nothing to say so.
+      - name: Check the binaries' architecture
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-arch.ps1 -Dir publish -Arch ${{ matrix.arch }}
 
       # Measure the AOT shim's cold-start overhead on real hardware and record it in the run summary - this
       # is the latency number the M1 spike could not get locally (no C++ workload there). Non-fatal.
@@ -52,21 +73,21 @@ jobs:
         continue-on-error: true
         run: |
           pwsh -File tools/bench-shim.ps1 -ShimDir publish 6>&1 | Tee-Object -FilePath bench.txt
-          "### tack-shim latency (NativeAOT, CI)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "### tack-shim latency (NativeAOT, win-${{ matrix.arch }}, CI)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           Get-Content bench.txt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       # --shortcuts None - tack is a console CLI, so no Desktop / Start Menu shortcuts.
       - name: Pack with Velopack
-        run: vpk pack --packId Tack --packTitle "Tack" --packVersion ${{ steps.version.outputs.VERSION }} --packDir publish/ --mainExe tack.exe --shortcuts None --outputDir releases/
+        run: vpk pack --packId Tack --packTitle "Tack" --packVersion ${{ steps.version.outputs.VERSION }} --packDir publish/ --mainExe tack.exe --shortcuts None --outputDir releases/ ${{ matrix.pack-args }}
 
-      # Everything in releases/: Tack-win-Setup.exe (what install.ps1 downloads and verifies), the Velopack
-      # update feed the in-app updater reads (nupkg + RELEASES + releases.win.json), and the portable .zip.
+      # Everything in releases/: the Setup.exe (what install.ps1 downloads and verifies), the Velopack update
+      # feed `tack update` reads (nupkg + RELEASES + releases.<channel>.json), and the portable .zip.
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: windows-release
+          name: windows-${{ matrix.arch }}-release
           path: releases/
           if-no-files-found: error
 
@@ -79,7 +100,9 @@ jobs:
         with:
           path: artifacts
 
-      # Flatten the build job into the single flat namespace a GitHub Release has, then hash it.
+      # Flatten both build legs into the single flat namespace a GitHub Release has, then hash it. Velopack
+      # keeps their names apart (the ARM64 leg's carry its channel, e.g. Tack-1.2.3-win-arm64-full.nupkg), and
+      # a clash is refused below rather than one leg silently overwriting the other.
       # SHA256SUMS.txt is what install.ps1 verifies the installer against before running it, so it has to
       # describe exactly the bytes that get uploaded - which is why it's generated here.
       - name: Collect artifacts and generate SHA256SUMS.txt
@@ -95,12 +118,15 @@ jobs:
             mv "$f" "$dest"
           done < <(find artifacts -type f | LC_ALL=C sort)
 
-          # install.ps1 resolves this asset by name from the release metadata; a release without it can't be
-          # installed by the one-liner, so fail here rather than shipping a broken install path.
-          if [ ! -f dist/Tack-win-Setup.exe ]; then
-            echo "::error::Tack-win-Setup.exe is missing - install.ps1 depends on it."
-            exit 1
-          fi
+          # install.ps1 resolves these assets by name from the release metadata (the ARM64 one on ARM64
+          # Windows), and `tack update` moves x64 installs on ARM64 to the win-arm64 feed. A release without
+          # either can't be installed natively on that architecture, so fail here rather than ship it.
+          for f in Tack-win-Setup.exe Tack-win-arm64-Setup.exe releases.win.json releases.win-arm64.json; do
+            if [ ! -f "dist/$f" ]; then
+              echo "::error::$f is missing - install.ps1 or tack update depends on it."
+              exit 1
+            fi
+          done
 
           # Generated outside dist/ and moved in, so the manifest can never race its own glob.
           ( cd dist && LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt )
