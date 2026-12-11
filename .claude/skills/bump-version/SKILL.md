@@ -116,8 +116,8 @@ Print, plainly:
 ## Notes
 
 - This skill does **not** commit, tag, or push - it only edits the two files (`Directory.Build.props` and
-  `CHANGELOG.md`) and reports. Tagging happens separately (see `publish.bat` / `release.yml`, which read the
-  version from `Directory.Build.props`).
+  `CHANGELOG.md`) and reports. Commit them on the branch being released; `/release-next-version` then
+  opens the PR, merges it once CI is green, tags `main` with this version and watches the release build.
 - The changelog is embedded at build time, so nothing under `src/` needs touching - a rebuild picks up the
   new content automatically for `tack changelog`.
 - Only the patch component is bumped. If the user wants a minor/major bump, they'll say so - follow their
