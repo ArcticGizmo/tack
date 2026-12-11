@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using Spectre.Console;
 using Spectre.Console.Cli;
 using Tack.Core;
@@ -45,7 +44,8 @@ public sealed class ToolsAvailableCommand : AsyncCommand<ToolsAvailableSettings>
             return 1;
         }
 
-        var arch = RuntimeInformation.OSArchitecture;
+        var host = Host.Current();
+        string arch = VersionSpec.ArchName(host.Native);
         IndexResult index;
         try
         {
@@ -59,12 +59,12 @@ public sealed class ToolsAvailableCommand : AsyncCommand<ToolsAvailableSettings>
             return 1;
         }
 
-        var rows = Available.List(source, index.Versions, arch, settings.Prefix, settings.All);
+        var rows = Available.List(source, index.Versions, host, settings.Prefix, settings.All);
         if (rows.Count == 0)
         {
             AnsiConsole.MarkupLine(settings.Prefix is { Length: > 0 } p
-                ? $"[yellow]{Markup.Escape(source.Publisher)} has nothing tack can install for {Markup.Escape(source.Tool)} {Markup.Escape(p)} on Windows {VersionSpec.ArchName(arch)}.[/] [grey](--all lists everything)[/]"
-                : $"[yellow]{Markup.Escape(source.Publisher)} lists nothing tack can install on Windows {VersionSpec.ArchName(arch)}.[/]");
+                ? $"[yellow]{Markup.Escape(source.Publisher)} has nothing tack can install for {Markup.Escape(source.Tool)} {Markup.Escape(p)} on Windows {arch}.[/] [grey](--all lists everything)[/]"
+                : $"[yellow]{Markup.Escape(source.Publisher)} lists nothing tack can install on Windows {arch}.[/]");
             return 0;
         }
 
@@ -75,8 +75,11 @@ public sealed class ToolsAvailableCommand : AsyncCommand<ToolsAvailableSettings>
         string Note(AvailableVersion r) => registered.TryGetValue(r.Version, out var iv)
             ? iv.Install is null ? "[grey]registered (tool add)[/]" : "[green]installed[/]"
             : r.Unavailable is { } why ? $"[grey]can't install: {Markup.Escape(why)}[/]"
-            : r.PreRelease ? "[yellow]pre-release[/]"
-            : "";
+            : string.Join(", ", new[]
+              {
+                  r.PreRelease ? "[yellow]pre-release[/]" : null,
+                  r.Emulated is { } e ? $"[yellow]{VersionSpec.ArchName(e)} only, runs emulated[/]" : null,
+              }.OfType<string>());
         bool anyNote = rows.Any(r => Note(r).Length > 0);
 
         var table = new Table().RoundedBorder();
@@ -92,7 +95,7 @@ public sealed class ToolsAvailableCommand : AsyncCommand<ToolsAvailableSettings>
         }
 
         string what = settings.All ? "every version" : settings.Prefix is { Length: > 0 } pre ? $"{pre}.x" : "the newest of each line";
-        AnsiConsole.MarkupLine($"[grey]{Markup.Escape(source.Tool)} from {Markup.Escape(source.Publisher)} for Windows {VersionSpec.ArchName(arch)}: {Markup.Escape(what)}[/]");
+        AnsiConsole.MarkupLine($"[grey]{Markup.Escape(source.Tool)} from {Markup.Escape(source.Publisher)} for Windows {arch}: {Markup.Escape(what)}[/]");
         AnsiConsole.Write(table);
         if (index.Offline is not null)
             AnsiConsole.MarkupLine($"[yellow]offline: this is the list from {ToolsInstallCommand.Ago(index.CachedAt!.Value)}[/] [grey]({Markup.Escape(index.Offline)})[/]");
@@ -170,7 +173,7 @@ public sealed class ToolsInstallCommand : AsyncCommand<ToolsInstallSettings>
     private static async Task<int> Install(IToolSource source, string requested, bool refresh, CancellationToken cancel)
     {
         var env = new TackEnvironment();
-        var arch = RuntimeInformation.OSArchitecture;
+        var host = Host.Current();
         using var net = new HttpDownloader(UserAgent());
 
         // 1. Which version.
@@ -178,8 +181,8 @@ public sealed class ToolsInstallCommand : AsyncCommand<ToolsInstallSettings>
             new IndexCache(TackPaths.User.InstallsCacheDir).LoadAsync(source, net.GetStringAsync, refresh, cancel));
         if (index.Offline is not null)
             AnsiConsole.MarkupLine($"[yellow]using the list of versions from {Ago(index.CachedAt!.Value)}[/] [grey]({Markup.Escape(index.Offline)})[/]");
-        var remote = VersionSpec.Resolve(source, index.Versions, requested, arch);
-        string version = remote.Version;
+        var resolved = VersionSpec.Resolve(source, index.Versions, requested, host);
+        string version = resolved.Version;
         if (!string.Equals(requested.Trim(), version, StringComparison.OrdinalIgnoreCase))
             AnsiConsole.MarkupLine($"[grey]{Markup.Escape(source.Tool)}@{Markup.Escape(requested.Trim())} ->[/] {Markup.Escape(version)}");
 
@@ -202,11 +205,15 @@ public sealed class ToolsInstallCommand : AsyncCommand<ToolsInstallSettings>
             AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(source.Tool)} {Markup.Escape(version)}'s folder is missing,[/] so tack is installing it again.");
         }
 
-        // 3. The plan (Node's hashes are a separate file).
-        string? checksums = remote.ChecksumsUrl is { } sums
+        // 3. The plan (Node's hashes are a separate file). An emulated build is said before it's downloaded (I6).
+        if (resolved.Emulated)
+            AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(source.Publisher)} has no Windows {VersionSpec.ArchName(host.Native)} build of " +
+                $"{Markup.Escape(source.Tool)} {Markup.Escape(version)}, so tack is installing the {VersionSpec.ArchName(resolved.Arch)} build,[/] " +
+                $"which Windows runs under emulation (slower to start and run).");
+        string? checksums = resolved.Remote.ChecksumsUrl is { } sums
             ? await Spin("Fetching checksums...", () => net.GetStringAsync(sums, cancel))
             : null;
-        var plan = source.Plan(remote, arch, checksums);
+        var plan = source.Plan(resolved.Remote, resolved.Arch, checksums);
 
         // 4. Download, check, unpack, place, post-install.
         var installer = new Installer(TackPaths.User.InstallsDir, net, new ProcessRunner());
@@ -217,7 +224,8 @@ public sealed class ToolsInstallCommand : AsyncCommand<ToolsInstallSettings>
         bool isDefault = ToolRegistry.Register(config, source.Tool, version, installed);
         env.Save(config);
 
-        AnsiConsole.MarkupLine($"[green]installed[/] {Markup.Escape(source.Tool)}@{Markup.Escape(version)} -> {Markup.Escape(installed.BinDir)}");
+        AnsiConsole.MarkupLine($"[green]installed[/] {Markup.Escape(source.Tool)}@{Markup.Escape(version)} " +
+            $"[grey]({VersionSpec.ArchName(resolved.Arch)}{(resolved.Emulated ? ", emulated" : "")})[/] -> {Markup.Escape(installed.BinDir)}");
         AnsiConsole.MarkupLine($"[grey]exposes:[/] {Markup.Escape(string.Join(", ", installed.Exposes))}");
         if (isDefault)
             AnsiConsole.MarkupLine($"[grey]it's the default {Markup.Escape(source.Tool)}, as the first version registered.[/]");
