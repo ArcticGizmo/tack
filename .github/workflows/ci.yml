@@ -1,0 +1,73 @@
+name: CI
+
+# One job per Windows architecture, each on a runner of that architecture (windows-11-arm is GitHub's hosted
+# ARM64 runner, the one release.yml's ARM64 leg uses). Each runs the .NET suite, the installer tests, and the
+# same publishes the release runs (NativeAOT shim included), then checks the binaries are the right
+# architecture and smoke-runs tack. So a broken ARM64 toolchain shows up on the PR, not first on a release tag.
+# The live install tests stay skipped (they need TACK_LIVE_TESTS=1 and download from nodejs.org / python.org).
+#
+# Pull requests (opened, new commits, reopened) and by hand; a plain branch push doesn't run it.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    name: windows-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
+
+      - name: Test (.NET)
+        run: dotnet test -c Release --blame-hang-timeout 10m --logger "trx;LogFileName=results.trx" --results-directory TestResults
+
+      # install.ps1's functions and the release pipeline's encoding rules, under Windows PowerShell 5.1 (what
+      # the one-liner usually runs in). Nothing here touches the network.
+      - name: Test (installer)
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-install.ps1
+
+      # The same publishes release.yml runs for this leg (minus Velopack packing). The shim is NativeAOT, so
+      # this fails here if the runner image loses its C++ linker for this architecture.
+      - name: Publish (win-${{ matrix.arch }})
+        run: |
+          dotnet publish src/Tack.Cli/Tack.Cli.csproj -c Release -r win-${{ matrix.arch }} --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=embedded -o publish/
+          dotnet publish src/Tack.Shim/Tack.Shim.csproj -c Release -r win-${{ matrix.arch }} -o publish/
+
+      - name: Check the binaries' architecture
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-arch.ps1 -Dir publish -Arch ${{ matrix.arch }}
+
+      - name: Smoke-run tack
+        run: |
+          ./publish/tack.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "tack --version exited $LASTEXITCODE" }
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-windows-${{ matrix.arch }}
+          path: TestResults/
+          if-no-files-found: ignore

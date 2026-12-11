@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Tack.Cli.Commands;
 using Xunit;
 
@@ -18,6 +19,14 @@ public class UpdateCommandTests
         Assert.Equal("https://github.com/x/y", UpdateCommand.RepoUrl(null, "https://github.com/x/y"));
         Assert.Equal("https://github.com/ArcticGizmo/tack", UpdateCommand.RepoUrl("", null));
     }
+
+    [Theory]
+    [InlineData(true, Architecture.X64, Architecture.Arm64, "win-arm64")] // x64 tack emulated on ARM64 Windows
+    [InlineData(true, Architecture.Arm64, Architecture.Arm64, null)]       // already native
+    [InlineData(true, Architecture.X64, Architecture.X64, null)]           // x64 machine
+    [InlineData(false, Architecture.X64, Architecture.Arm64, null)]        // not Windows
+    public void Only_an_emulated_x64_tack_on_arm64_windows_switches_channel(bool windows, Architecture process, Architecture os, string? expected) =>
+        Assert.Equal(expected, UpdateCommand.NativeSwitchChannel(windows, process, os));
 }
 
 public class ZoneSpecTests

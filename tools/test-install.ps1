@@ -17,8 +17,9 @@ function Check([string]$name, [bool]$cond) {
     if ($cond) { $script:pass++; Write-Host "  PASS  $name" -ForegroundColor Green }
     else { $script:fail++; Write-Host "  FAIL  $name" -ForegroundColor Red }
 }
-function CheckThrows([string]$name, [scriptblock]$sb) {
-    try { & $sb | Out-Null; Check $name $false } catch { Check $name $true }
+function CheckThrows([string]$name, [scriptblock]$sb, [string]$like) {
+    try { & $sb | Out-Null; Check $name $false }
+    catch { Check $name ([string]::IsNullOrEmpty($like) -or "$($_.Exception.Message)" -like "*$like*") }
 }
 
 # --- Load install.ps1's functions without running the entrypoint or the #Requires directive. ---
@@ -36,7 +37,9 @@ $pipeline = @(
     'run.bat',
     'tools\test-install.ps1',
     'tools\bench-shim.ps1',
-    '.github\workflows\release.yml'
+    'tools\check-arch.ps1',
+    '.github\workflows\release.yml',
+    '.github\workflows\ci.yml'
 )
 foreach ($rel in $pipeline) {
     $p = Join-Path $root $rel
@@ -83,8 +86,60 @@ $release = [pscustomobject]@{
 Check "resolves a present asset" ((Get-AssetUrl -Release $release -Name 'Tack-win-Setup.exe') -eq 'https://example/download')
 CheckThrows "throws for a missing asset (e.g. no SHA256SUMS.txt)" { Get-AssetUrl -Release $release -Name 'SHA256SUMS.txt' }
 
-# --- 5. The real manifest publish.bat writes (only if a local pack exists) --------------------------
-Write-Host "`n[5] Local releases\SHA256SUMS.txt (skipped if you haven't run publish.bat)"
+# --- 5. Architecture: detection, the requested build, and the Setup asset (ported from perch) --------
+Write-Host "`n[5] Architecture"
+# An x64 PowerShell on ARM64 Windows sees PROCESSOR_ARCHITECTURE=AMD64; the registry value is the truth.
+Check 'ARM64 registry value wins over an emulated x64 process' ((ConvertTo-TackArch -Machine 'ARM64' -Wow64 '' -Process 'AMD64') -eq 'arm64')
+Check 'native ARM64 PowerShell' ((ConvertTo-TackArch -Machine 'ARM64' -Wow64 '' -Process 'ARM64') -eq 'arm64')
+Check 'x64 machine' ((ConvertTo-TackArch -Machine 'AMD64' -Wow64 '' -Process 'AMD64') -eq 'x64')
+Check '32-bit PowerShell on ARM64, registry unreadable, uses PROCESSOR_ARCHITEW6432' ((ConvertTo-TackArch -Machine '' -Wow64 'ARM64' -Process 'x86') -eq 'arm64')
+Check 'registry unreadable falls back to the process' ((ConvertTo-TackArch -Machine $null -Wow64 $null -Process 'ARM64') -eq 'arm64')
+Check 'nothing known defaults to x64' ((ConvertTo-TackArch -Machine '' -Wow64 '' -Process '') -eq 'x64')
+$hostArch = Get-NativeArch
+Check "Get-NativeArch on this host returns a shipped build ($hostArch)" ($hostArch -in 'x64', 'arm64')
+
+Check 'no request takes the native arch (arm64)' ((Resolve-TargetArch -Requested '' -Native 'arm64') -eq 'arm64')
+Check 'no request takes the native arch (x64)' ((Resolve-TargetArch -Requested $null -Native 'x64') -eq 'x64')
+Check 'x64 can be forced on ARM64 (emulation)' ((Resolve-TargetArch -Requested 'x64' -Native 'arm64') -eq 'x64')
+Check 'case and the AMD64 alias are accepted' ((Resolve-TargetArch -Requested ' AMD64 ' -Native 'arm64') -eq 'x64')
+Check 'arm64 on ARM64' ((Resolve-TargetArch -Requested 'ARM64' -Native 'arm64') -eq 'arm64')
+CheckThrows 'refuses arm64 on an x64 machine' { Resolve-TargetArch -Requested 'arm64' -Native 'x64' } 'only runs on ARM64'
+CheckThrows 'refuses an unknown arch' { Resolve-TargetArch -Requested 'x86' -Native 'x64' } "Unknown architecture 'x86'"
+
+$both    = [pscustomobject]@{ assets = @([pscustomobject]@{ name = 'Tack-win-Setup.exe' }, [pscustomobject]@{ name = 'Tack-win-arm64-Setup.exe' }) }
+$x64Only = [pscustomobject]@{ assets = @([pscustomobject]@{ name = 'Tack-win-Setup.exe' }) }
+$pick = Select-SetupAsset -Release $both -Arch 'arm64'
+Check 'ARM64 picks the ARM64 installer' ($pick.Name -eq 'Tack-win-arm64-Setup.exe' -and $pick.Arch -eq 'arm64')
+$pick = Select-SetupAsset -Release $both -Arch 'x64'
+Check 'x64 keeps the original installer name' ($pick.Name -eq 'Tack-win-Setup.exe' -and $pick.Arch -eq 'x64')
+$pick = Select-SetupAsset -Release $x64Only -Arch 'arm64'
+Check 'ARM64 on a pre-ARM64 release falls back to x64 and says so' ($pick.Name -eq 'Tack-win-Setup.exe' -and $pick.Arch -eq 'x64')
+
+# --- 6. An existing install is not overwritten without -Force -------------------------------------
+Write-Host "`n[6] Assert-NotInstalled"
+$fakeRoot = Join-Path ([IO.Path]::GetTempPath()) ("tack-install-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+try {
+    New-Item -ItemType Directory -Path $fakeRoot | Out-Null
+    Check 'no install: nothing to refuse' ($null -eq (Assert-NotInstalled -Root $fakeRoot))
+    New-Item -ItemType Directory -Path (Join-Path $fakeRoot 'current') | Out-Null
+    Set-Content -LiteralPath (Join-Path $fakeRoot 'current\tack.exe') -Value ''
+    CheckThrows 'an install is refused, pointing at tack update' { Assert-NotInstalled -Root $fakeRoot } 'tack update'
+    Check '-Force goes ahead (with a warning)' ($null -eq (Assert-NotInstalled -Root $fakeRoot -Force 3>$null))
+}
+finally {
+    Remove-Item -LiteralPath $fakeRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- 7. The release gate names the assets install.ps1 and tack update rely on -----------------------
+Write-Host "`n[7] release.yml requires both architectures"
+$releaseYml = Get-Content -Raw -LiteralPath (Join-Path $root '.github\workflows\release.yml')
+foreach ($asset in 'Tack-win-Setup.exe', 'Tack-win-arm64-Setup.exe', 'releases.win-arm64.json') {
+    Check "release gate requires $asset" ($releaseYml -match [regex]::Escape($asset))
+}
+Check 'the ARM64 leg packs on the win-arm64 channel' ($releaseYml -match '--channel win-arm64')
+
+# --- 8. The real manifest publish.bat writes (only if a local pack exists) --------------------------
+Write-Host "`n[8] Local releases\SHA256SUMS.txt (skipped if you haven't run publish.bat)"
 $localSums = Join-Path $root 'releases\SHA256SUMS.txt'
 if (Test-Path $localSums) {
     $mBytes = [IO.File]::ReadAllBytes($localSums)
